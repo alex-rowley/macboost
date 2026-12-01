@@ -27,8 +27,11 @@ class PyModel:
     """Reads the JSON written by MacBooster.save / save_model."""
 
     def __init__(self, path):
-        with open(path) as fh:
-            m = json.load(fh)
+        if isinstance(path, (bytes, bytearray)):
+            m = json.loads(path)
+        else:
+            with open(path) as fh:
+                m = json.load(fh)
         if m.get("version") != 1:
             raise ValueError("unsupported model file version")
         self.objective = int(m["objective"])

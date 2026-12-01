@@ -96,6 +96,26 @@ with tempfile.TemporaryDirectory() as tmp:
     p1, p2 = m2.predict(Xm), loaded.predict(Xm)
     check(bool(np.array_equal(p1, p2)), "predictions bitwise identical after round-trip")
 
+print("pickle / deepcopy carry the model, not the pointer")
+import copy, gc, pickle
+_src = MacBoostRegressor(n_estimators=20, max_depth=4).fit(Xm, ym)
+_ref = _src.predict(Xm[:500])
+_dc = copy.deepcopy(_src)
+check(_dc._handle.ptr != _src._handle.ptr, "deepcopy gets its own native handle")
+del _src; gc.collect()
+check(bool(np.array_equal(_dc.predict(Xm[:500]), _ref)), "deepcopy survives freeing the original")
+_pk = pickle.loads(pickle.dumps(_dc))
+check(bool(np.array_equal(_pk.predict(Xm[:500]), _ref)), "pickle round trip is bitwise identical")
+_pk2 = pickle.loads(pickle.dumps(_dc))
+_pk2.fold(0.5, 1.0)
+check(bool(np.array_equal(_pk.predict(Xm[:500]), _ref)), "copies are independent after fold on one")
+from sklearn.model_selection import cross_validate
+_cv = cross_validate(MacBoostRegressor(n_estimators=10), Xm, ym, cv=2, n_jobs=2, return_estimator=True)
+check(all(e.predict(Xm[:5]).shape == (5,) for e in _cv["estimator"]),
+      "cross_validate(n_jobs=2, return_estimator=True) estimators predict in the parent")
+_un = pickle.loads(pickle.dumps(MacBoostRegressor(n_estimators=3)))
+check(_un._handle is None and _un.n_estimators == 3, "unfitted estimator round-trips")
+
 print("parameter aliases (LightGBM / XGBoost native spellings)")
 m3 = MacBoostRegressor(num_iterations=42, eta=0.3, gamma=0.5, lambda_l2=2.0)
 check(m3.n_estimators == 42 and m3.learning_rate == 0.3
@@ -193,13 +213,18 @@ with _tf.TemporaryDirectory() as _tmp:
     md.save_model(f"{_tmp}/m.json")
     native_pred = md.predict(Xd[:5000])
     np.save(f"{_tmp}/X.npy", Xd[:5000]); np.save(f"{_tmp}/p.npy", native_pred)
+    import pickle as _pickle
+    with open(f"{_tmp}/m.pkl", "wb") as _fh:
+        _pickle.dump(md, _fh)
     code = (
-        "import os, numpy as np\n"
+        "import os, pickle, numpy as np\n"
         "import macboost\n"
         "from macboost import MacBoostRegressor\n"
         "from macboost import _core\n"
         "assert not _core.native_available(), 'native lib should be disabled'\n"
         f"m = MacBoostRegressor.load_model('{_tmp}/m.json')\n"
+        f"mp = pickle.load(open('{_tmp}/m.pkl', 'rb'))\n"
+        f"assert np.allclose(mp.predict(np.load('{_tmp}/X.npy')), np.load('{_tmp}/p.npy'), atol=2e-4)\n"
         f"X = np.load('{_tmp}/X.npy'); ref = np.load('{_tmp}/p.npy')\n"
         "pred = m.predict(X)\n"
         "assert np.allclose(pred, ref, atol=2e-4), float(np.abs(pred-ref).max())\n"

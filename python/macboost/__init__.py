@@ -437,6 +437,25 @@ class _BaseBooster:
             model._pymodel = PyModel(path)
         return model
 
+    # pickle / deepcopy: the native handle travels as model bytes and is
+    # rebuilt on the other side, falling back to the pure-Python scorer.
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        if state.get("_handle") is not None:
+            state["_model_bytes"] = _core.to_bytes(state.pop("_handle"))
+        return state
+
+    def __setstate__(self, state):
+        blob = state.pop("_model_bytes", None)
+        self.__dict__.update(state)
+        self._handle = None
+        if blob is not None:
+            if _core.native_available():
+                self._handle = _core.from_bytes(blob)
+            else:
+                from ._pyinfer import PyModel
+                self._pymodel = PyModel(blob)
+
     @property
     def n_trees_(self):
         if getattr(self, "_pymodel", None) is not None:

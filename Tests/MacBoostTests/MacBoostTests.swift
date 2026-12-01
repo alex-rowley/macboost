@@ -304,3 +304,20 @@ final class MacBoostTests: XCTestCase {
         XCTAssertEqual(reported, recomputed, accuracy: 2e-3)
     }
 }
+
+final class SerializationTests: XCTestCase {
+    func testSerializedBytesRoundTrip() throws {
+        let rows = 2000, cols = 5
+        var X = [Float](repeating: 0, count: rows * cols)
+        for i in X.indices { X[i] = Float.random(in: 0..<1) }
+        let y = (0..<rows).map { X[$0] * 3 + X[rows + $0] }
+        var p = BoosterParams(); p.numTrees = 15; p.maxDepth = 4
+        let b = try MacBooster(params: p)
+        try b.fit(featureMajor: X, rows: rows, cols: cols, labels: y)
+        let data = try b.serialized()
+        let copy = try MacBooster.deserialize(data)
+        XCTAssertEqual(b.predict(featureMajor: X, rows: rows, cols: cols),
+                       copy.predict(featureMajor: X, rows: rows, cols: cols))
+        XCTAssertEqual(try copy.serialized(), data)
+    }
+}

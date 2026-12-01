@@ -278,6 +278,37 @@ public func macboost_load(
     }
 }
 
+/// The model as a NUL-terminated JSON string (caller frees with macboost_free_string).
+@_cdecl("macboost_serialize")
+public func macboost_serialize(
+    _ handle: UnsafeMutableRawPointer?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutablePointer<CChar>? {
+    guard let handle else { setError(err, "null handle"); return nil }
+    do {
+        let json = String(decoding: try booster(handle).serialized(), as: UTF8.self)
+        return strdup(json)
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+@_cdecl("macboost_deserialize")
+public func macboost_deserialize(
+    _ json: UnsafePointer<CChar>?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    guard let json else { setError(err, "null json"); return nil }
+    do {
+        let b = try MacBooster.deserialize(Data(String(cString: json).utf8))
+        return Unmanaged.passRetained(b).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
 @_cdecl("macboost_fold")
 public func macboost_fold(
     _ handle: UnsafeMutableRawPointer?, _ scale: Float,

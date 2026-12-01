@@ -106,7 +106,9 @@ the gap further because subset-split search is nearly free in-kernel.
 
 Training requires an Apple-silicon Mac on macOS 15+. The wheel itself
 installs on any platform — on Linux you get inference and model export,
-not training (see [Deployment](#deployment)).
+not training (see [Deployment](#deployment)). Any CPython works,
+including conda-forge builds (fixed in 1.6.2: earlier versions failed
+to compile the kernels under conda's SDK-11 interpreter).
 
 **Python** — a prebuilt wheel, no compiler or toolchain needed:
 
@@ -131,7 +133,7 @@ dependencies):
 ```sh
 git clone https://github.com/alex-rowley/macboost && cd macboost
 swift build -c release        # library, CLI (.build/release/macboost), dylib
-swift test                    # 83 behavioural tests
+swift test                    # 84 behavioural tests
 ./scripts/build_wheel.sh && pip install python/dist/*.whl
 ```
 
@@ -270,6 +272,12 @@ NaN routing, categorical splits, objective transforms:
 model = MacBoostRegressor.load_model("model.json")   # works on Linux
 preds = model.predict(X)
 ```
+
+Fitted models also pickle: `joblib.dump`/`load`, `copy.deepcopy`, and
+joblib workers returning fitted estimators (`cross_validate(...,
+return_estimator=True)`, skforecast's `ForecasterDirect`) all carry the
+model bytes, and unpickling where there is no Metal core lands on the
+same pure-Python scorer.
 
 Simplest path, and faster than it sounds: the scorer walks the whole
 forest level-synchronously (one `(rows, trees)` position matrix, ~12
@@ -509,7 +517,7 @@ within ±0.03 of alpha).
 
 ## Tests
 
-`swift test` runs 83 behavioural tests adapted from the LightGBM and
+`swift test` runs 84 behavioural tests adapted from the LightGBM and
 XGBoost open-source suites (upstream sources cited per test in
 `Tests/MacBoostTests/`):
 
@@ -529,9 +537,9 @@ XGBoost open-source suites (upstream sources cited per test in
   a stored projection scores raw and pre-projected input identically
 - End-to-end surfaces: `scripts/test_cli.sh` (CSV/TSV/LibSVM/mbds/
   multiclass/importance flows) and `uv run scripts/test_python.py`
-  (111 checks: sklearn interop incl. real GridSearchCV/cross_val_score
+  (117 checks: sklearn interop incl. real GridSearchCV/cross_val_score
   runs, objectives, weights, multiclass with string labels, SHAP,
-  guardrails, calibration folds, input projections, MLX/PyTorch array interop)
+  guardrails, pickle/deepcopy, calibration folds, input projections, MLX/PyTorch array interop)
 
 These tests caught real bugs during development — a double-applied
 learning rate under bagging, a monotonicity leak from crossed bounds in

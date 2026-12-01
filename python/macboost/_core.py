@@ -83,6 +83,10 @@ def _configure(_lib):
     _lib.macboost_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _c_char_pp]
     _lib.macboost_load.restype = ctypes.c_void_p
     _lib.macboost_load.argtypes = [ctypes.c_char_p, _c_char_pp]
+    _lib.macboost_serialize.restype = ctypes.c_void_p   # char* we must free ourselves
+    _lib.macboost_serialize.argtypes = [ctypes.c_void_p, _c_char_pp]
+    _lib.macboost_deserialize.restype = ctypes.c_void_p
+    _lib.macboost_deserialize.argtypes = [ctypes.c_char_p, _c_char_pp]
     _lib.macboost_fold.restype = ctypes.c_int32
     _lib.macboost_fold.argtypes = [ctypes.c_void_p, ctypes.c_float, _f32_p,
                                    ctypes.c_int64, _c_char_pp]
@@ -140,6 +144,14 @@ class _Handle:
         if getattr(self, "ptr", None):
             _lib.macboost_free(self.ptr)
             self.ptr = None
+
+    # pickle / deepcopy carry the model bytes, never the raw pointer.
+    def __reduce__(self):
+        return (_Handle._restore, (to_bytes(self),))
+
+    @staticmethod
+    def _restore(blob):
+        return from_bytes(blob)
 
 
 def train(config: dict, X, y, eval_set=None, sample_weight=None) -> _Handle:
@@ -260,6 +272,25 @@ def save(handle: _Handle, path: str) -> None:
 def load(path: str) -> _Handle:
     err = ctypes.c_char_p()
     ptr = _lib.macboost_load(str(path).encode(), ctypes.byref(err))
+    if not ptr:
+        raise MacBoostError(_take_error(err))
+    return _Handle(ptr)
+
+
+def to_bytes(handle: _Handle) -> bytes:
+    """The model as UTF-8 JSON, byte-identical to what save() writes."""
+    err = ctypes.c_char_p()
+    ptr = _lib.macboost_serialize(handle.ptr, ctypes.byref(err))
+    if not ptr:
+        raise MacBoostError(_take_error(err))
+    data = ctypes.string_at(ptr)
+    _lib.macboost_free_string(ctypes.cast(ptr, ctypes.c_char_p))
+    return data
+
+
+def from_bytes(data: bytes) -> _Handle:
+    err = ctypes.c_char_p()
+    ptr = _lib.macboost_deserialize(bytes(data), ctypes.byref(err))
     if not ptr:
         raise MacBoostError(_take_error(err))
     return _Handle(ptr)

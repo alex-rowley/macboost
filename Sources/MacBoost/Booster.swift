@@ -2261,6 +2261,11 @@ public final class MacBooster {
     }
 
     public func save(to url: URL) throws {
+        try serialized().write(to: url)
+    }
+
+    /// The model as JSON bytes, exactly what `save(to:)` writes.
+    public func serialized() throws -> Data {
         let m = ModelFile(version: 1, objective: params.objective.rawValue,
                           numBins: trainedNumBins, baseScore: baseScore,
                           numFeatures: numFeatures,
@@ -2271,11 +2276,15 @@ public final class MacBooster {
                           baseScores: baseScores,
                           calibration: calibration,
                           projection: projection)
-        try JSONEncoder().encode(m).write(to: url)
+        return try JSONEncoder().encode(m)
     }
 
     public static func load(from url: URL) throws -> MacBooster {
-        let m = try JSONDecoder().decode(ModelFile.self, from: Data(contentsOf: url))
+        try deserialize(Data(contentsOf: url))
+    }
+
+    public static func deserialize(_ data: Data) throws -> MacBooster {
+        let m = try JSONDecoder().decode(ModelFile.self, from: data)
         guard m.version == 1, let obj = Objective(rawValue: m.objective) else {
             throw MacBoostError.internalError("unsupported model file")
         }
