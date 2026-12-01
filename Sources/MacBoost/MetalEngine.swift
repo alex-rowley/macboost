@@ -50,6 +50,9 @@ final class MetalEngine {
 
         let opts = MTLCompileOptions()
         opts.mathMode = .fast
+        // Pin the MSL version: the default follows the host executable's SDK,
+        // and SDK-11 hosts (conda-forge Python) default to 2.3, before atomic_float.
+        opts.languageVersion = .version3_0
         let lib: MTLLibrary
         do {
             lib = try device.makeLibrary(source: mslSource, options: opts)
