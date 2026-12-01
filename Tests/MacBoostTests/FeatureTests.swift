@@ -340,3 +340,39 @@ final class FeatureTests: XCTestCase {
         XCTAssertEqual(p1, p2, "round-tripped model must predict bitwise identically")
     }
 }
+
+final class CategoricalPerformanceTests: XCTestCase {
+    /// Categorical split search once sorted up to 255 categories per
+    /// (feature, node) in a single thread; 254-level columns made fits
+    /// ~20x slower than the same columns as numerics. Guard the ratio.
+    func testHighCardinalityCategoricalsCostLikeNumerics() throws {
+        let rows = 150_000, cols = 7, card = 254
+        var rng = SplitMix64(seed: 99)
+        var X = [Float](repeating: 0, count: rows * cols)
+        var effects = [Float](repeating: 0, count: 3 * card)
+        for i in effects.indices { effects[i] = Float(rng.uniform()) * 4 - 2 }
+        var y = [Float](repeating: 0, count: rows)
+        for i in 0..<rows {
+            for f in 0..<4 { X[f * rows + i] = Float(rng.uniform()) }
+            for c in 0..<3 {
+                let v = Int(rng.next() % UInt64(card))
+                X[(4 + c) * rows + i] = Float(v)
+                y[i] += effects[c * card + v]
+            }
+            y[i] += 3 * X[i]
+        }
+        func fitTime(categorical: Set<Int>) throws -> Double {
+            var p = BoosterParams(); p.numTrees = 20; p.maxDepth = 6
+            p.categoricalFeatures = categorical
+            let b = try MacBooster(params: p)
+            let t0 = Clock.now()
+            try b.fit(featureMajor: X, rows: rows, cols: cols, labels: y)
+            return Clock.since(t0)
+        }
+        _ = try fitTime(categorical: [])                 // warm the pipeline
+        let numeric = try fitTime(categorical: [])
+        let cat = try fitTime(categorical: [4, 5, 6])
+        XCTAssertLessThan(cat, 4 * numeric,
+                          "categorical fit \(cat)s vs numeric \(numeric)s")
+    }
+}

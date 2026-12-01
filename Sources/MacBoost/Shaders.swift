@@ -334,37 +334,6 @@ struct SplitParams {
 
 struct SplitResult { float gain; uint bin; float gl; float hl; uint flags; };
 
-// Stable ascending insertion sort of eligible bins by g/(h + smooth) —
-// LightGBM's Fisher ordering. Categories with fewer than minDataPerGroup
-// rows are left out (they always route right), as in LightGBM: at deep
-// nodes a high-cardinality feature spreads a few rows per category, and
-// sorting those by their gradient mean fits noise with ~k degrees of
-// freedom. Shared by find_splits (to score subsets) and the decide /
-// leaf-wise apply kernels (to reconstruct the winning subset's bitmask),
-// so every caller must pass the same minDataPerGroup.
-inline int cat_sort(device const float *h, uint numBins, float catSmooth,
-                    float minDataPerGroup,
-                    thread ushort *order_, thread float *key)
-{
-    int m = 0;
-    for (uint b = 0; b < numBins; ++b) {
-        float hb = h[b*HIST_CH+1];
-        if (hb > 0.0f && h[b*HIST_CH+2] >= minDataPerGroup) {
-            order_[m] = ushort(b);
-            key[m] = h[b*HIST_CH] / (hb + catSmooth);
-            ++m;
-        }
-    }
-    for (int i = 1; i < m; ++i) {
-        ushort ob = order_[i]; float ok = key[i]; int j = i - 1;
-        while (j >= 0 && key[j] > ok) {
-            key[j+1] = key[j]; order_[j+1] = order_[j]; --j;
-        }
-        key[j+1] = ok; order_[j+1] = ob;
-    }
-    return m;
-}
-
 // One thread per (feature, node), XGBoost-style gain with L2 regularisation.
 // Numeric features: prefix scan over data bins, trying the missing bin on
 // each side (learned default direction). Categorical features: LightGBM's
@@ -384,6 +353,7 @@ kernel void find_splits(
 {
     uint f = gid.x, node = gid.y;
     if (f >= p.numFeatures || node >= p.numNodes) return;
+    if (featFlags[f] == 1) return;            // find_splits_cat owns these
     // Liveness guard: dead nodes' histogram slices are never zeroed nor
     // written, so never read them. stats.z (sample count) is written by
     // decide_splits for both children of every real split; the root is
@@ -411,28 +381,7 @@ kernel void find_splits(
     float bestGain = -INFINITY; uint bestBin = 0;
     float bgl = 0.0f, bhl = 0.0f; uint bflags = 0;
 
-    if (featFlags[f] == 1) {
-        // Categorical: the missing bin participates as one more category.
-        ushort order_[256]; float key[256];
-        int m = cat_sort(h, p.numBins, p.catSmooth, p.minDataPerGroup, order_, key);
-        // At most maxCatThreshold categories go left, and the categorical
-        // gain carries catL2 extra regularisation (LightGBM's
-        // max_cat_threshold / cat_l2), both curbing subset overfitting.
-        int limit = min(m - 1, int(p.maxCatThreshold));
-        float gl = 0.0f, hl = 0.0f;
-        for (int i = 0; i < limit; ++i) {
-            uint b = order_[i];
-            gl += h[b*HIST_CH]; hl += h[b*HIST_CH+1];
-            float gr = G - gl, hr = H - hl;
-            if (hl < p.minChildHess || hr < p.minChildHess) continue;
-            float lam = p.lambda + p.catL2;
-            float gain = gl*gl/(hl+lam) + gr*gr/(hr+lam) - parentScore;
-            if (gain > bestGain) {
-                bestGain = gain; bestBin = uint(i + 1);
-                bgl = gl; bhl = hl; bflags = FLAG_CATEGORICAL;
-            }
-        }
-    } else {
+    {
         float Gm = h[dataBins*HIST_CH], Hm = h[dataBins*HIST_CH+1];
         int cst = int(monotone[f]);
         float gl = 0.0f, hl = 0.0f;
@@ -475,7 +424,117 @@ kernel void find_splits(
     results[node * p.numFeatures + f] = r;
 }
 
+// Categorical split search, one 256-thread threadgroup per (feature, node).
+// LightGBM's Fisher method: eligible bins (h > 0, count >= minDataPerGroup)
+// sort by g/(h + smooth) — a stable bitonic sort in threadgroup memory,
+// ties by bin — then thread 0 scans prefixes of that order with the same
+// arithmetic as before. The winning subset's bitmask is written here so no
+// apply kernel ever sorts again. `bin` in the result is the prefix length.
+kernel void find_splits_cat(
+    device const float  *hist      [[buffer(0)]],
+    device const uint   *catIndex  [[buffer(1)]],   // feature id per categorical column
+    device const uchar  *featMask  [[buffer(2)]],
+    device SplitResult  *results   [[buffer(3)]],
+    device const float4 *stats     [[buffer(4)]],
+    device const uint   *nodeSlot  [[buffer(5)]],
+    device uint         *splitMask [[buffer(6)]],   // 8 words per (node, feature)
+    constant SplitParams &p        [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint f = catIndex[tg.x], node = tg.y;
+    if (node >= p.numNodes) return;
+    bool dead = (p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f)
+        || featMask[f] == 0;
+    if (dead) {
+        if (tid == 0) {
+            SplitResult none;
+            none.gain = -INFINITY; none.bin = 0; none.gl = 0; none.hl = 0; none.flags = 0;
+            results[node * p.numFeatures + f] = none;
+        }
+        return;
+    }
+    device const float *h =
+        hist + (((ulong)nodeSlot[node] * p.numFeatures + f) * p.numBins) * HIST_CH;
+
+    threadgroup float key[TG_SIZE];
+    threadgroup ushort idx[TG_SIZE];
+    threadgroup float gArr[TG_SIZE], hArr[TG_SIZE];
+    threadgroup atomic_uint maskTG[8];
+    threadgroup uint bestK;
+
+    float g = 0.0f, hh = 0.0f, c = 0.0f;
+    if (tid < p.numBins) { g = h[tid*HIST_CH]; hh = h[tid*HIST_CH+1]; c = h[tid*HIST_CH+2]; }
+    gArr[tid] = g; hArr[tid] = hh;
+    bool eligible = tid < p.numBins && hh > 0.0f && c >= p.minDataPerGroup;
+    key[tid] = eligible ? g / (hh + p.catSmooth) : INFINITY;
+    idx[tid] = ushort(tid);
+    if (tid < 8) atomic_store_explicit(&maskTG[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 2; k <= TG_SIZE; k <<= 1) {
+        for (uint j = k >> 1; j > 0; j >>= 1) {
+            uint o = tid ^ j;
+            if (o > tid) {
+                float ka = key[tid], kb = key[o];
+                ushort ia = idx[tid], ib = idx[o];
+                bool asc = (tid & k) == 0;
+                bool gt = ka > kb || (ka == kb && ia > ib);
+                if (gt == asc) { key[tid] = kb; key[o] = ka; idx[tid] = ib; idx[o] = ia; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tid == 0) {
+        float G = 0.0f, H = 0.0f;
+        for (uint b = 0; b < p.numBins; ++b) { G += gArr[b]; H += hArr[b]; }
+        float parentScore = (G * G) / (H + p.lambda);
+        int m = 0;
+        while (m < int(TG_SIZE) && key[m] < INFINITY) ++m;
+        // At most maxCatThreshold categories go left, and the categorical
+        // gain carries catL2 extra regularisation (LightGBM's
+        // max_cat_threshold / cat_l2), both curbing subset overfitting.
+        int limit = min(m - 1, int(p.maxCatThreshold));
+        float bestGain = -INFINITY; uint bestBin = 0;
+        float bgl = 0.0f, bhl = 0.0f; uint bflags = 0;
+        float gl = 0.0f, hl = 0.0f;
+        for (int i = 0; i < limit; ++i) {
+            uint b = idx[i];
+            gl += gArr[b]; hl += hArr[b];
+            float gr = G - gl, hr = H - hl;
+            if (hl < p.minChildHess || hr < p.minChildHess) continue;
+            float lam = p.lambda + p.catL2;
+            float gain = gl*gl/(hl+lam) + gr*gr/(hr+lam) - parentScore;
+            if (gain > bestGain) {
+                bestGain = gain; bestBin = uint(i + 1);
+                bgl = gl; bhl = hl; bflags = FLAG_CATEGORICAL;
+            }
+        }
+        SplitResult r;
+        r.gain = bestGain; r.bin = bestBin; r.gl = bgl; r.hl = bhl; r.flags = bflags;
+        results[node * p.numFeatures + f] = r;
+        bestK = bestBin;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < bestK) {
+        uint b = idx[tid];
+        atomic_fetch_or_explicit(&maskTG[b >> 5], 1u << (b & 31u), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 8)
+        splitMask[((ulong)node * p.numFeatures + f) * 8 + tid] =
+            atomic_load_explicit(&maskTG[tid], memory_order_relaxed);
+}
+
 struct NodeSplit { int feature; uint bin; uint flags; };  // feature < 0 => leaf
+
+inline float mask_count(device const float *h, device const uint *m, uint numBins) {
+    float c = 0.0f;
+    for (uint b = 0; b < numBins; ++b)
+        if ((m[b >> 5] >> (b & 31u)) & 1u) c += h[b*HIST_CH+2];
+    return c;
+}
 
 inline bool goes_left(uchar b, NodeSplit s, uint numBins,
                       device const uint *catMask, uint node)
@@ -499,7 +558,7 @@ struct LWParams {
     uint numLeaves; uint maxDepth; uint samplesPerGroup; uint sliceLen;
     uint numFeatures; uint numBins; uint numTiles; uint numSamples;
     float lambda; float learningRate; float minSplitGain; float catSmooth;
-    float minDataPerGroup; uint pad0; uint pad1; uint pad2;
+    float minDataPerGroup; uint numCat; uint pad1; uint pad2;
 };
 
 struct LWOpen {
@@ -507,6 +566,7 @@ struct LWOpen {
     float G; float H;
     uint depth; int bestF;          // -1 closed/leaf, -2 eval pending
     SplitResult best;
+    uint mask[8];                   // categorical subset (valid when best is categorical)
 };
 
 struct LWState {
@@ -702,7 +762,8 @@ kernel void leaf_init(
     device float   *cover             [[buffer(5)]],
     device float2  *bounds            [[buffer(6)]],
     device const uint *rootCount      [[buffer(7)]],
-    constant LWParams &p              [[buffer(8)]],
+    device const uint *splitMask      [[buffer(8)]],
+    constant LWParams &p              [[buffer(9)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid != 0) return;
@@ -723,6 +784,8 @@ kernel void leaf_init(
     LWOpen root;
     root.node = 0; root.slot = 0; root.segStart = 0; root.count = rootCount[0];
     root.G = G; root.H = H; root.depth = 0; root.bestF = bestF; root.best = best;
+    if (bestF >= 0 && (best.flags & FLAG_CATEGORICAL))
+        for (uint w = 0; w < 8; ++w) root.mask[w] = splitMask[uint(bestF) * 8 + w];
     open[0] = root;
     state->openCount = 1;
     state->leaves = 1;
@@ -746,7 +809,8 @@ kernel void leaf_pick_apply(
     device LWSpec  *spec        [[buffer(11)]],
     device uint    *slotMap     [[buffer(12)]],  // [0]=child slot [1]=parent slot
     device uint    *segIO       [[buffer(13)]],  // [0]=build segStart [1]=build count
-    constant LWParams &p        [[buffer(15)]],
+    device const uint *splitMask [[buffer(15)]],
+    constant LWParams &p        [[buffer(16)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid != 0) return;
@@ -767,6 +831,9 @@ kernel void leaf_pick_apply(
             }
             open[oi].bestF = cf;
             open[oi].best = cbest;
+            if (cf >= 0 && (cbest.flags & FLAG_CATEGORICAL))
+                for (uint w = 0; w < 8; ++w)
+                    open[oi].mask[w] = splitMask[(row * p.numFeatures + uint(cf)) * 8 + w];
         }
     }
     spec->active = 0;
@@ -792,13 +859,8 @@ kernel void leaf_pick_apply(
     float leftCount = 0.0f;
     uint m8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (best.flags & FLAG_CATEGORICAL) {
-        ushort order_[256]; float key[256];
-        cat_sort(h, p.numBins, p.catSmooth, p.minDataPerGroup, order_, key);
-        for (uint i2 = 0; i2 < best.bin; ++i2) {
-            uint b = order_[i2];
-            m8[b >> 5] |= (1u << (b & 31u));
-            leftCount += h[b*HIST_CH+2];
-        }
+        for (uint w = 0; w < 8; ++w) m8[w] = L.mask[w];
+        leftCount = mask_count(h, &open[bi].mask[0], p.numBins);
     } else {
         for (uint b = 0; b <= best.bin; ++b) leftCount += h[b*HIST_CH+2];
         if (best.flags & FLAG_DEFAULT_LEFT)
@@ -912,7 +974,9 @@ kernel void leaf_step(
     device uint    *argsBuild   [[buffer(19)]],   // 3 uints each: tg counts
     device uint    *argsSub     [[buffer(20)]],
     device uint    *argsFind    [[buffer(21)]],
-    constant LWParams &p        [[buffer(22)]],
+    device const uint *splitMask [[buffer(22)]],
+    device uint    *argsFindCat [[buffer(23)]],
+    constant LWParams &p        [[buffer(24)]],
     uint tid [[thread_index_in_threadgroup]])
 {
     if (tid == 0) {
@@ -932,6 +996,10 @@ kernel void leaf_step(
                     }
                     open[oi].bestF = cf;
                     open[oi].best = cbest;
+                    if (cf >= 0 && (cbest.flags & FLAG_CATEGORICAL))
+                        for (uint w = 0; w < 8; ++w)
+                            open[oi].mask[w] =
+                                splitMask[(row * p.numFeatures + uint(cf)) * 8 + w];
                 }
             }
         }
@@ -943,6 +1011,7 @@ kernel void leaf_step(
         argsBuild[0] = 0; argsBuild[1] = 0; argsBuild[2] = 0;
         argsSub[0] = 0; argsSub[1] = 1; argsSub[2] = 1;
         argsFind[0] = 0; argsFind[1] = 1; argsFind[2] = 1;
+        argsFindCat[0] = 0; argsFindCat[1] = 1; argsFindCat[2] = 1;
         if (state->done != 0 || state->leaves >= p.numLeaves) {
             state->done = 1;
         } else {
@@ -965,13 +1034,8 @@ kernel void leaf_step(
                 float leftCount = 0.0f;
                 uint m8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (best.flags & FLAG_CATEGORICAL) {
-                    ushort order_[256]; float key[256];
-                    cat_sort(h, p.numBins, p.catSmooth, p.minDataPerGroup, order_, key);
-                    for (uint i2 = 0; i2 < best.bin; ++i2) {
-                        uint b = order_[i2];
-                        m8[b >> 5] |= (1u << (b & 31u));
-                        leftCount += h[b*HIST_CH+2];
-                    }
+                    for (uint w = 0; w < 8; ++w) m8[w] = L.mask[w];
+                    leftCount = mask_count(h, &open[bi].mask[0], p.numBins);
                 } else {
                     for (uint b = 0; b <= best.bin; ++b) leftCount += h[b*HIST_CH+2];
                     if (best.flags & FLAG_DEFAULT_LEFT)
@@ -1054,6 +1118,7 @@ kernel void leaf_step(
                     argsSub[1] = 1; argsSub[2] = 1;
                     argsFind[0] = (p.numFeatures + TG_SIZE - 1) / TG_SIZE;
                     argsFind[1] = 2; argsFind[2] = 1;
+                    argsFindCat[0] = p.numCat; argsFindCat[1] = 2; argsFindCat[2] = 1;
                 }
                 open[i0] = cl;
                 open[i1] = cr;
@@ -1393,7 +1458,8 @@ kernel void decide_splits(
     device float             *nodeGains     [[buffer(14)]],
     device float2            *bounds        [[buffer(15)]],
     device const char        *monotone      [[buffer(16)]],
-    constant DecideParams    &p             [[buffer(17)]],
+    device const uint        *splitMask     [[buffer(17)]],
+    constant DecideParams    &p             [[buffer(18)]],
     uint tid [[thread_position_in_threadgroup]])
 {
     // Root totals from feature 0's histogram (all bins, missing included).
@@ -1428,15 +1494,10 @@ kernel void decide_splits(
                 hist + (((ulong)local * p.numFeatures + uint(bestF)) * p.numBins) * HIST_CH;
             float leftCount = 0.0f;
             if (best.flags & FLAG_CATEGORICAL) {
-                ushort order_[256]; float key[256];
-                cat_sort(h, p.numBins, p.catSmooth, p.minDataPerGroup, order_, key);
-                uint mask[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                for (uint i2 = 0; i2 < best.bin; ++i2) {
-                    uint b = order_[i2];
-                    mask[b >> 5] |= (1u << (b & 31u));
-                    leftCount += h[b*HIST_CH+2];
-                }
-                for (uint w = 0; w < 8; ++w) catMask[a*8u + w] = mask[w];
+                device const uint *m =
+                    splitMask + ((ulong)local * p.numFeatures + uint(bestF)) * 8;
+                for (uint w = 0; w < 8; ++w) catMask[a*8u + w] = m[w];
+                leftCount = mask_count(h, m, p.numBins);
             } else {
                 for (uint b = 0; b <= best.bin; ++b) leftCount += h[b*HIST_CH+2];
                 if (best.flags & FLAG_DEFAULT_LEFT)

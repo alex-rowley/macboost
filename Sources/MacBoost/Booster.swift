@@ -205,7 +205,7 @@ private struct LWParamsHost {
     var sliceLen: UInt32; var numFeatures: UInt32; var numBins: UInt32
     var numTiles: UInt32; var numSamples: UInt32
     var lambda: Float; var learningRate: Float; var minSplitGain: Float; var catSmooth: Float
-    var minDataPerGroup: Float; var pad0: UInt32 = 0; var pad1: UInt32 = 0; var pad2: UInt32 = 0
+    var minDataPerGroup: Float; var numCat: UInt32 = 0; var pad1: UInt32 = 0; var pad2: UInt32 = 0
 }
 
 private struct LWSpecHost {
@@ -600,6 +600,8 @@ public final class MacBooster {
         var featFlags = [UInt8](repeating: 0, count: cols)
         for f in categorical { featFlags[f] = 1 }
         let featFlagsBuf = engine.makeBuffer(featFlags)
+        let catIndex = (0..<cols).filter { featFlags[$0] == 1 }.map { UInt32($0) }
+        let catIndexBuf = engine.makeBuffer(catIndex.isEmpty ? [UInt32(0)] : catIndex)
         let numTiles = (cols + tileF - 1) / tileF
         // Grad AND hess quantisation scales are GPU-reduced per tree
         // (dynamic), so unbounded hessians (poisson/tweedie), sample
@@ -721,6 +723,16 @@ public final class MacBooster {
         var histPrevBuf = engine.makeBuffer(length: histLen)
         let deriveMapBuf = engine.makeBuffer(length: maxBuildNodes * 3 * 4)
         let splitResBuf = engine.makeBuffer(length: maxBuildNodes * cols * MemoryLayout<SplitResult>.stride)
+        // Winning categorical subset per (node, feature), 8 words each.
+        let splitMaskBuf = engine.makeBuffer(length: max(maxBuildNodes, 2) * cols * 32)
+        func splitParams(numNodes: Int, levelStart: Int) -> SplitParams {
+            SplitParams(numFeatures: UInt32(cols), numBins: UInt32(nBins),
+                        numNodes: UInt32(numNodes), lambda: lambda,
+                        minChildHess: params.minChildHess, minSplitGain: params.minSplitGain,
+                        catSmooth: params.catSmooth, levelStart: UInt32(levelStart),
+                        catL2: params.catL2, minDataPerGroup: Float(params.minDataPerGroup),
+                        maxCatThreshold: UInt32(params.maxCatThreshold))
+        }
         let nodeSplitsBuf = engine.makeBuffer(length: totalNodes * MemoryLayout<NodeSplit>.stride)
         let leafValuesBuf = engine.makeBuffer(length: totalNodes * 4)
         let statsBuf = engine.makeBuffer(length: totalNodes * 16)     // (G,H,count) float4
@@ -780,12 +792,13 @@ public final class MacBooster {
         let leafMaskBuf = engine.makeBuffer(length: 32)
         let lwSpecBuf = engine.makeBuffer(length: MemoryLayout<LWSpecHost>.stride)
         let lwStateBuf = engine.makeBuffer(length: 32)
-        let lwOpenBuf = engine.makeBuffer(length: max(16, (2 * numLeaves + 2) * 52))
+        let lwOpenBuf = engine.makeBuffer(length: max(16, (2 * numLeaves + 2) * 84))
         let lwSlotMapBuf = engine.makeBuffer(length: 16)
         let lwSegIOBuf = engine.makeBuffer(length: 16)
         let lwArgsBuild = engine.makeBuffer(length: 16)
         let lwArgsSub = engine.makeBuffer(length: 16)
         let lwArgsFind = engine.makeBuffer(length: 16)
+        let lwArgsFindCat = engine.makeBuffer(length: 16)
         let lwDeltaBuf = engine.makeBuffer(length: max(16, totalNodes * 4))
         let nodeSlotIdentBuf = engine.makeBuffer(
             (0..<UInt32(max(1, maxBuildNodes))).map { $0 })
@@ -1039,7 +1052,7 @@ public final class MacBooster {
             numTiles: UInt32(numTiles), numSamples: UInt32(rows),
             lambda: lambda, learningRate: lr,
             minSplitGain: params.minSplitGain, catSmooth: params.catSmooth,
-            minDataPerGroup: Float(params.minDataPerGroup))
+            minDataPerGroup: Float(params.minDataPerGroup), numCat: UInt32(catIndex.count))
         let maxSegGroups = (rows + lwSpg - 1) / lwSpg
         func growLeafWiseTree(t: Int, classIdx: Int) throws {
             gossActive = params.goss && t >= gossWarmup
@@ -1184,9 +1197,18 @@ public final class MacBooster {
                                            maxCatThreshold: UInt32(params.maxCatThreshold)),
                        grid: MTLSize(width: cols, height: 1, depth: 1),
                        threadgroup: tg1D)
+            if !catIndex.isEmpty {
+                e.dispatch("find_splits_cat",
+                           buffers: [histPoolBuf, catIndexBuf, featMaskBuf, splitResBuf,
+                                     statsBuf, nodeSlotIdentBuf, splitMaskBuf],
+                           params: splitParams(numNodes: 1, levelStart: 0),
+                           grid: MTLSize(width: catIndex.count, height: 1, depth: 1),
+                           threadgroup: tg1D, threadgroupGrid: true)
+            }
             e.dispatch("leaf_init",
                        buffers: [splitResBuf, histPoolBuf, lwOpenBuf, lwStateBuf,
-                                 leafValuesBuf, coverBuf, boundsBuf, leafSegCountBuf],
+                                 leafValuesBuf, coverBuf, boundsBuf, leafSegCountBuf,
+                                 splitMaskBuf],
                        params: lwParams,
                        grid: MTLSize(width: 1, height: 1, depth: 1),
                        threadgroup: MTLSize(width: 1, height: 1, depth: 1))
@@ -1201,7 +1223,8 @@ public final class MacBooster {
                                          gainsBuf, coverBuf, boundsBuf, monotoneBuf,
                                          leafMaskBuf, lwSpecBuf, lwSlotMapBuf, lwSegIOBuf,
                                          splitResBuf, binsBuf, orderABuf, orderBBuf,
-                                         statsBuf, lwArgsBuild, lwArgsSub, lwArgsFind],
+                                         statsBuf, lwArgsBuild, lwArgsSub, lwArgsFind,
+                                         splitMaskBuf, lwArgsFindCat],
                                params: lwParams,
                                grid: MTLSize(width: 1, height: 1, depth: 1),
                                threadgroup: tg1D, threadgroupGrid: true)
@@ -1233,6 +1256,13 @@ public final class MacBooster {
                                                    minDataPerGroup: Float(params.minDataPerGroup),
                                                    maxCatThreshold: UInt32(params.maxCatThreshold)),
                                indirect: lwArgsFind, threadgroup: tg1D)
+                    if !catIndex.isEmpty {
+                        engine.dispatchIndirect(cb, "find_splits_cat",
+                                   buffers: [histPoolBuf, catIndexBuf, featMaskBuf, splitResBuf,
+                                             statsBuf, lwSlotMapBuf, splitMaskBuf],
+                                   params: splitParams(numNodes: 2, levelStart: 1),
+                                   indirect: lwArgsFindCat, threadgroup: tg1D)
+                    }
                     continue
                 }
                 engine.dispatch(cb, "leaf_pick_apply",
@@ -1240,7 +1270,7 @@ public final class MacBooster {
                                      nodeSplitsBuf, leafValuesBuf, catMaskBuf,
                                      gainsBuf, coverBuf, boundsBuf, monotoneBuf,
                                      leafMaskBuf, lwSpecBuf, lwSlotMapBuf, lwSegIOBuf,
-                                     splitResBuf],
+                                     splitResBuf, splitMaskBuf],
                            params: lwParams,
                            grid: MTLSize(width: 1, height: 1, depth: 1),
                            threadgroup: MTLSize(width: 1, height: 1, depth: 1))
@@ -1303,6 +1333,14 @@ public final class MacBooster {
                                                maxCatThreshold: UInt32(params.maxCatThreshold)),
                            grid: MTLSize(width: cols, height: 2, depth: 1),
                            threadgroup: tg1D)
+                if !catIndex.isEmpty {
+                    engine.dispatch(cb, "find_splits_cat",
+                               buffers: [histPoolBuf, catIndexBuf, featMaskBuf, splitResBuf,
+                                         statsBuf, lwSlotMapBuf, splitMaskBuf],
+                               params: splitParams(numNodes: 2, levelStart: 0),
+                               grid: MTLSize(width: catIndex.count, height: 2, depth: 1),
+                               threadgroup: tg1D, threadgroupGrid: true)
+                }
             }
 
             e = engine.beginCompute(cb)
@@ -1604,6 +1642,14 @@ public final class MacBooster {
                                                     maxCatThreshold: UInt32(params.maxCatThreshold)),
                                 grid: MTLSize(width: cols, height: numLevel, depth: 1),
                                 threadgroup: tg1D)
+                if !catIndex.isEmpty {
+                    e.dispatch("find_splits_cat",
+                               buffers: [histCurBuf, catIndexBuf, featMaskBuf, splitResBuf,
+                                         statsBuf, nodeSlotIdentBuf, splitMaskBuf],
+                               params: splitParams(numNodes: numLevel, levelStart: levelStart),
+                               grid: MTLSize(width: catIndex.count, height: numLevel, depth: 1),
+                               threadgroup: tg1D, threadgroupGrid: true)
+                }
                 let nextLevel = min(d + 1, maxDepth - 1)
                 e.dispatch("decide_splits",
                                 buffers: [splitResBuf, histCurBuf, nodeSplitsBuf, leafValuesBuf,
@@ -1612,7 +1658,7 @@ public final class MacBooster {
                                           buildCountL[nextLevel], deriveMapBuf, numDeriveBuf,
                                           activeTotalL[nextLevel], histArgsL[nextLevel],
                                           routeArgsL[nextLevel], gainsBuf,
-                                          boundsBuf, monotoneBuf],
+                                          boundsBuf, monotoneBuf, splitMaskBuf],
                                 params: DecideParams(levelStart: UInt32(levelStart),
                                                      numLevel: UInt32(numLevel),
                                                      numFeatures: UInt32(cols),

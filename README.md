@@ -99,8 +99,10 @@ uv run scripts/compare.py export              # LightGBM + XGBoost, same bytes
 
 Why the speedup varies: histogram work — where the GPU dominates — scales
 with rows × features, so wide data (100 columns: 5–8×) benefits more than
-narrow data (HIGGS's 28 columns: 3.5×). Categorical-heavy workloads widen
-the gap further because subset-split search is nearly free in-kernel.
+narrow data (HIGGS's 28 columns: 3.5×). Categorical columns cost about
+the same as numeric ones at any cardinality: subset-split search sorts
+each node's categories in threadgroup memory, so five 254-level columns
+on 300k rows fit in 0.19s against 0.13s for the same columns as numerics.
 
 ## Install
 
@@ -133,7 +135,7 @@ dependencies):
 ```sh
 git clone https://github.com/alex-rowley/macboost && cd macboost
 swift build -c release        # library, CLI (.build/release/macboost), dylib
-swift test                    # 84 behavioural tests
+swift test                    # 85 behavioural tests
 ./scripts/build_wheel.sh && pip install python/dist/*.whl
 ```
 
@@ -517,7 +519,7 @@ within ±0.03 of alpha).
 
 ## Tests
 
-`swift test` runs 84 behavioural tests adapted from the LightGBM and
+`swift test` runs 85 behavioural tests adapted from the LightGBM and
 XGBoost open-source suites (upstream sources cited per test in
 `Tests/MacBoostTests/`):
 
