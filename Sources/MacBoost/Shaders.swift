@@ -334,12 +334,91 @@ struct SplitParams {
 
 struct SplitResult { float gain; uint bin; float gl; float hl; uint flags; };
 
-// One thread per (feature, node), XGBoost-style gain with L2 regularisation.
-// Numeric features: prefix scan over data bins, trying the missing bin on
-// each side (learned default direction). Categorical features: LightGBM's
-// Fisher method — sort non-empty bins by grad/hess ratio, scan prefixes of
-// that order; `bin` in the result is the left-subset size k. gl/hl are
-// always the ACTUAL left-child totals (missing/subset included).
+inline SplitResult split_none() {
+    SplitResult r;
+    r.gain = -INFINITY; r.bin = 0; r.gl = 0; r.hl = 0; r.flags = 0;
+    return r;
+}
+
+// Numeric split search over one (node, feature) histogram slice: prefix
+// scan over data bins, trying the missing bin on each side. `cst` is the
+// monotone constraint (-1/0/+1). gl/hl are the ACTUAL left-child totals.
+inline SplitResult scan_numeric_split(device const float *h, uint numBins,
+                                      float lambda, float minChildHess, int cst)
+{
+    uint dataBins = numBins - 1;
+    float G = 0.0f, H = 0.0f;
+    for (uint b = 0; b < numBins; ++b) { G += h[b*HIST_CH]; H += h[b*HIST_CH+1]; }
+    float parentScore = (G * G) / (H + lambda);
+    SplitResult best = split_none();
+    float Gm = h[dataBins*HIST_CH], Hm = h[dataBins*HIST_CH+1];
+    float gl = 0.0f, hl = 0.0f;
+    for (uint b = 0; b + 1 < dataBins; ++b) {
+        gl += h[b*HIST_CH]; hl += h[b*HIST_CH+1];
+        {   // missing goes right
+            float rg = G - gl, rh = H - hl;
+            if (hl >= minChildHess && rh >= minChildHess) {
+                bool ok = true;
+                if (cst != 0) {
+                    float vl = -gl / (hl + lambda), vr = -rg / (rh + lambda);
+                    ok = cst > 0 ? vl <= vr : vl >= vr;
+                }
+                float gain = gl*gl/(hl+lambda) + rg*rg/(rh+lambda) - parentScore;
+                if (ok && gain > best.gain) {
+                    best.gain = gain; best.bin = b; best.gl = gl; best.hl = hl; best.flags = 0;
+                }
+            }
+        }
+        if (Hm > 0.0f) {   // missing goes left
+            float lg = gl + Gm, lh = hl + Hm;
+            float rg = G - lg, rh = H - lh;
+            if (lh >= minChildHess && rh >= minChildHess) {
+                bool ok = true;
+                if (cst != 0) {
+                    float vl = -lg / (lh + lambda), vr = -rg / (rh + lambda);
+                    ok = cst > 0 ? vl <= vr : vl >= vr;
+                }
+                float gain = lg*lg/(lh+lambda) + rg*rg/(rh+lambda) - parentScore;
+                if (ok && gain > best.gain) {
+                    best.gain = gain; best.bin = b; best.gl = lg; best.hl = lh;
+                    best.flags = FLAG_DEFAULT_LEFT;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// Categorical prefix scan over bins already sorted by g/(h + smooth):
+// idx[i] is the i-th bin in that order, `limit` the longest prefix to try.
+// `bin` in the result is the prefix length; catL2 adds to lambda in the
+// child terms only (LightGBM cat_l2).
+inline SplitResult scan_cat_prefixes(threadgroup const float *gArr,
+                                     threadgroup const float *hArr,
+                                     threadgroup const ushort *idx, int limit,
+                                     float G, float H, float lambda, float catL2,
+                                     float minChildHess)
+{
+    float parentScore = (G * G) / (H + lambda);
+    SplitResult best = split_none();
+    float gl = 0.0f, hl = 0.0f;
+    for (int i = 0; i < limit; ++i) {
+        uint b = idx[i];
+        gl += gArr[b]; hl += hArr[b];
+        float gr = G - gl, hr = H - hl;
+        if (hl < minChildHess || hr < minChildHess) continue;
+        float lam = lambda + catL2;
+        float gain = gl*gl/(hl+lam) + gr*gr/(hr+lam) - parentScore;
+        if (gain > best.gain) {
+            best.gain = gain; best.bin = uint(i + 1);
+            best.gl = gl; best.hl = hl; best.flags = FLAG_CATEGORICAL;
+        }
+    }
+    return best;
+}
+
+// One thread per (numeric feature, node); categorical features are handled
+// by find_splits_cat. The scan itself lives in scan_numeric_split.
 kernel void find_splits(
     device const float  *hist      [[buffer(0)]],
     device const uchar  *featFlags [[buffer(1)]],
@@ -358,70 +437,14 @@ kernel void find_splits(
     // written, so never read them. stats.z (sample count) is written by
     // decide_splits for both children of every real split; the root is
     // always live.
-    if (p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f) {
-        SplitResult none;
-        none.gain = -INFINITY; none.bin = 0; none.gl = 0; none.hl = 0; none.flags = 0;
-        results[node * p.numFeatures + f] = none;
-        return;
-    }
-    if (featMask[f] == 0) {
-        SplitResult none;
-        none.gain = -INFINITY; none.bin = 0; none.gl = 0; none.hl = 0; none.flags = 0;
-        results[node * p.numFeatures + f] = none;
+    if ((p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f) || featMask[f] == 0) {
+        results[node * p.numFeatures + f] = split_none();
         return;
     }
     device const float *h =
         hist + (((ulong)nodeSlot[node] * p.numFeatures + f) * p.numBins) * HIST_CH;
-    uint dataBins = p.numBins - 1;
-
-    float G = 0.0f, H = 0.0f;
-    for (uint b = 0; b < p.numBins; ++b) { G += h[b*HIST_CH]; H += h[b*HIST_CH+1]; }
-    float parentScore = (G * G) / (H + p.lambda);
-
-    float bestGain = -INFINITY; uint bestBin = 0;
-    float bgl = 0.0f, bhl = 0.0f; uint bflags = 0;
-
-    {
-        float Gm = h[dataBins*HIST_CH], Hm = h[dataBins*HIST_CH+1];
-        int cst = int(monotone[f]);
-        float gl = 0.0f, hl = 0.0f;
-        for (uint b = 0; b + 1 < dataBins; ++b) {
-            gl += h[b*HIST_CH]; hl += h[b*HIST_CH+1];
-            {   // missing goes right
-                float rg = G - gl, rh = H - hl;
-                if (hl >= p.minChildHess && rh >= p.minChildHess) {
-                    bool ok = true;
-                    if (cst != 0) {
-                        float vl = -gl / (hl + p.lambda), vr = -rg / (rh + p.lambda);
-                        ok = cst > 0 ? vl <= vr : vl >= vr;
-                    }
-                    float gain = gl*gl/(hl+p.lambda) + rg*rg/(rh+p.lambda) - parentScore;
-                    if (ok && gain > bestGain) {
-                        bestGain = gain; bestBin = b; bgl = gl; bhl = hl; bflags = 0;
-                    }
-                }
-            }
-            if (Hm > 0.0f) {   // missing goes left
-                float lg = gl + Gm, lh = hl + Hm;
-                float rg = G - lg, rh = H - lh;
-                if (lh >= p.minChildHess && rh >= p.minChildHess) {
-                    bool ok = true;
-                    if (cst != 0) {
-                        float vl = -lg / (lh + p.lambda), vr = -rg / (rh + p.lambda);
-                        ok = cst > 0 ? vl <= vr : vl >= vr;
-                    }
-                    float gain = lg*lg/(lh+p.lambda) + rg*rg/(rh+p.lambda) - parentScore;
-                    if (ok && gain > bestGain) {
-                        bestGain = gain; bestBin = b; bgl = lg; bhl = lh;
-                        bflags = FLAG_DEFAULT_LEFT;
-                    }
-                }
-            }
-        }
-    }
-    SplitResult r;
-    r.gain = bestGain; r.bin = bestBin; r.gl = bgl; r.hl = bhl; r.flags = bflags;
-    results[node * p.numFeatures + f] = r;
+    results[node * p.numFeatures + f] =
+        scan_numeric_split(h, p.numBins, p.lambda, p.minChildHess, int(monotone[f]));
 }
 
 // Categorical split search, one 256-thread threadgroup per (feature, node).
@@ -447,11 +470,7 @@ kernel void find_splits_cat(
     bool dead = (p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f)
         || featMask[f] == 0;
     if (dead) {
-        if (tid == 0) {
-            SplitResult none;
-            none.gain = -INFINITY; none.bin = 0; none.gl = 0; none.hl = 0; none.flags = 0;
-            results[node * p.numFeatures + f] = none;
-        }
+        if (tid == 0) results[node * p.numFeatures + f] = split_none();
         return;
     }
     device const float *h =
@@ -489,32 +508,15 @@ kernel void find_splits_cat(
     if (tid == 0) {
         float G = 0.0f, H = 0.0f;
         for (uint b = 0; b < p.numBins; ++b) { G += gArr[b]; H += hArr[b]; }
-        float parentScore = (G * G) / (H + p.lambda);
         int m = 0;
         while (m < int(TG_SIZE) && key[m] < INFINITY) ++m;
-        // At most maxCatThreshold categories go left, and the categorical
-        // gain carries catL2 extra regularisation (LightGBM's
-        // max_cat_threshold / cat_l2), both curbing subset overfitting.
+        // At most maxCatThreshold categories go left (LightGBM's
+        // max_cat_threshold), curbing subset overfitting.
         int limit = min(m - 1, int(p.maxCatThreshold));
-        float bestGain = -INFINITY; uint bestBin = 0;
-        float bgl = 0.0f, bhl = 0.0f; uint bflags = 0;
-        float gl = 0.0f, hl = 0.0f;
-        for (int i = 0; i < limit; ++i) {
-            uint b = idx[i];
-            gl += gArr[b]; hl += hArr[b];
-            float gr = G - gl, hr = H - hl;
-            if (hl < p.minChildHess || hr < p.minChildHess) continue;
-            float lam = p.lambda + p.catL2;
-            float gain = gl*gl/(hl+lam) + gr*gr/(hr+lam) - parentScore;
-            if (gain > bestGain) {
-                bestGain = gain; bestBin = uint(i + 1);
-                bgl = gl; bhl = hl; bflags = FLAG_CATEGORICAL;
-            }
-        }
-        SplitResult r;
-        r.gain = bestGain; r.bin = bestBin; r.gl = bgl; r.hl = bhl; r.flags = bflags;
+        SplitResult r = scan_cat_prefixes(gArr, hArr, idx, limit, G, H,
+                                          p.lambda, p.catL2, p.minChildHess);
         results[node * p.numFeatures + f] = r;
-        bestK = bestBin;
+        bestK = r.bin;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < bestK) {
@@ -534,6 +536,53 @@ inline float mask_count(device const float *h, device const uint *m, uint numBin
     for (uint b = 0; b < numBins; ++b)
         if ((m[b >> 5] >> (b & 31u)) & 1u) c += h[b*HIST_CH+2];
     return c;
+}
+
+// Best split over a node's per-feature candidates; bestF stays -1 if none.
+inline SplitResult best_feature(device const SplitResult *results, uint numFeatures,
+                                thread int &bestF)
+{
+    bestF = -1;
+    SplitResult best = split_none();
+    for (uint f = 0; f < numFeatures; ++f) {
+        SplitResult r = results[f];
+        if (r.gain > best.gain) { best = r; bestF = int(f); }
+    }
+    return best;
+}
+
+// Rows going left under `s`, from the split feature's histogram slice.
+// `mask` is the categorical subset (read only for categorical splits).
+inline float left_count(device const float *h, SplitResult s, device const uint *mask,
+                        uint numBins)
+{
+    if (s.flags & FLAG_CATEGORICAL) return mask_count(h, mask, numBins);
+    float c = 0.0f;
+    for (uint b = 0; b <= s.bin; ++b) c += h[b*HIST_CH+2];
+    if (s.flags & FLAG_DEFAULT_LEFT) c += h[(numBins-1)*HIST_CH+2];
+    return c;
+}
+
+// Monotone bounds propagation (LightGBM basic mode): children inherit the
+// parent's bounds; a split on a constrained feature additionally caps both
+// sides at the midpoint of the two child values. The midpoint is clamped
+// into the parent's bounds FIRST: nested constrained splits can otherwise
+// drift it past an inherited bound, crossing the child interval (lo > hi)
+// and silently discarding the ancestor's constraint.
+inline void child_bounds(float2 pb, int cst, float lG, float lH, float rG, float rH,
+                         float lambda, thread float2 &lb, thread float2 &rb)
+{
+    lb = pb; rb = pb;
+    if (cst == 0) return;
+    float vl = -lG / (lH + lambda);
+    float vr = -rG / (rH + lambda);
+    float mid = clamp(0.5f * (vl + vr), pb.x, pb.y);
+    if (cst > 0) { lb.y = min(lb.y, mid); rb.x = max(rb.x, mid); }
+    else         { lb.x = max(lb.x, mid); rb.y = min(rb.y, mid); }
+}
+
+inline float leaf_value(float G, float H, float lambda, float learningRate, float2 bb) {
+    return learningRate * clamp(-G / (H + lambda), bb.x, bb.y);
 }
 
 inline bool goes_left(uchar b, NodeSplit s, uint numBins,
@@ -752,6 +801,34 @@ kernel void leaf_reset(
     }
 }
 
+// Fold a find pass's results (row 0 or 1 of `results`) into pending leaf
+// `oi`, capturing the categorical subset mask before the slot is reused.
+inline void lw_fold(device LWOpen *open, uint oi, device const SplitResult *results,
+                    device const uint *splitMask, uint row, uint numFeatures)
+{
+    int cf;
+    SplitResult cbest = best_feature(results + row * numFeatures, numFeatures, cf);
+    open[oi].bestF = cf;
+    open[oi].best = cbest;
+    if (cf >= 0 && (cbest.flags & FLAG_CATEGORICAL))
+        for (uint w = 0; w < 8; ++w)
+            open[oi].mask[w] = splitMask[(row * numFeatures + uint(cf)) * 8 + w];
+}
+
+// Index of the open leaf with the largest finite gain above minSplitGain,
+// or -1 when nothing is worth splitting.
+inline int lw_pick(device const LWOpen *open, uint openCount, float minSplitGain) {
+    int bi = -1;
+    float bg = minSplitGain;
+    for (uint i = 0; i < openCount; ++i) {
+        if (open[i].bestF >= 0 && isfinite(open[i].best.gain)
+            && open[i].best.gain > bg) {
+            bg = open[i].best.gain; bi = int(i);
+        }
+    }
+    return bi;
+}
+
 // After the root's histogram + find: totals, root leaf value, open[0].
 kernel void leaf_init(
     device const SplitResult *results [[buffer(0)]],
@@ -771,15 +848,10 @@ kernel void leaf_init(
     for (uint b = 0; b < p.numBins; ++b) {
         G += hist[b*HIST_CH]; H += hist[b*HIST_CH+1]; C += hist[b*HIST_CH+2];
     }
-    int bestF = -1;
-    SplitResult best;
-    best.gain = -INFINITY; best.bin = 0; best.gl = 0; best.hl = 0; best.flags = 0;
-    for (uint f = 0; f < p.numFeatures; ++f) {
-        SplitResult r = results[f];
-        if (r.gain > best.gain) { best = r; bestF = int(f); }
-    }
+    int bestF;
+    SplitResult best = best_feature(results, p.numFeatures, bestF);
     bounds[0] = float2(-FLT_MAX, FLT_MAX);
-    leafValues[0] = p.learningRate * clamp(-G / (H + p.lambda), -FLT_MAX, FLT_MAX);
+    leafValues[0] = leaf_value(G, H, p.lambda, p.learningRate, bounds[0]);
     cover[0] = C;
     LWOpen root;
     root.node = 0; root.slot = 0; root.segStart = 0; root.count = rootCount[0];
@@ -820,34 +892,15 @@ kernel void leaf_pick_apply(
         uint idxs[2] = { state->smallIdx, state->bigIdx };
         for (uint row = 0; row < 2; ++row) {
             uint oi = idxs[row];
-            if (open[oi].bestF != -2) continue;
-            int cf = -1;
-            SplitResult cbest;
-            cbest.gain = -INFINITY; cbest.bin = 0; cbest.gl = 0; cbest.hl = 0;
-            cbest.flags = 0;
-            for (uint f = 0; f < p.numFeatures; ++f) {
-                SplitResult r = results[row * p.numFeatures + f];
-                if (r.gain > cbest.gain) { cbest = r; cf = int(f); }
-            }
-            open[oi].bestF = cf;
-            open[oi].best = cbest;
-            if (cf >= 0 && (cbest.flags & FLAG_CATEGORICAL))
-                for (uint w = 0; w < 8; ++w)
-                    open[oi].mask[w] = splitMask[(row * p.numFeatures + uint(cf)) * 8 + w];
+            if (open[oi].bestF == -2)
+                lw_fold(open, oi, results, splitMask, row, p.numFeatures);
         }
     }
     spec->active = 0;
     segIO[1] = 0;                       // build_histograms sees count 0 when idle
     if (state->done != 0 || state->leaves >= p.numLeaves) { state->done = 1; return; }
 
-    int bi = -1;
-    float bg = p.minSplitGain;
-    for (uint i = 0; i < state->openCount; ++i) {
-        if (open[i].bestF >= 0 && isfinite(open[i].best.gain)
-            && open[i].best.gain > bg) {
-            bg = open[i].best.gain; bi = int(i);
-        }
-    }
+    int bi = lw_pick(open, state->openCount, p.minSplitGain);
     if (bi < 0) { state->done = 1; return; }
     LWOpen L = open[bi];
 
@@ -856,16 +909,10 @@ kernel void leaf_pick_apply(
     device const float *h =
         hist + (((ulong)L.slot * p.numFeatures + uint(bestF)) * p.numBins) * HIST_CH;
 
-    float leftCount = 0.0f;
     uint m8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    if (best.flags & FLAG_CATEGORICAL) {
+    if (best.flags & FLAG_CATEGORICAL)
         for (uint w = 0; w < 8; ++w) m8[w] = L.mask[w];
-        leftCount = mask_count(h, &open[bi].mask[0], p.numBins);
-    } else {
-        for (uint b = 0; b <= best.bin; ++b) leftCount += h[b*HIST_CH+2];
-        if (best.flags & FLAG_DEFAULT_LEFT)
-            leftCount += h[(p.numBins-1)*HIST_CH+2];
-    }
+    float leftCount = left_count(h, best, &open[bi].mask[0], p.numBins);
     NodeSplit ns; ns.feature = bestF; ns.bin = best.bin; ns.flags = best.flags;
     splits[L.node] = ns;
     gains[L.node] = best.gain;
@@ -879,22 +926,15 @@ kernel void leaf_pick_apply(
     float rG = L.G - lG, rH = L.H - lH;
     uint lCount = uint(leftCount);
     uint rCount = L.count - lCount;
-    float2 pb = bounds[L.node];
-    float2 lb = pb, rb = pb;
     int cst = (best.flags & FLAG_CATEGORICAL) ? 0 : int(monotone[bestF]);
-    if (cst != 0) {
-        float vl = -lG / (lH + p.lambda);
-        float vr = -rG / (rH + p.lambda);
-        float mid = clamp(0.5f * (vl + vr), pb.x, pb.y);
-        if (cst > 0) { lb.y = min(lb.y, mid); rb.x = max(rb.x, mid); }
-        else         { lb.x = max(lb.x, mid); rb.y = min(rb.y, mid); }
-    }
+    float2 lb, rb;
+    child_bounds(bounds[L.node], cst, lG, lH, rG, rH, p.lambda, lb, rb);
     bounds[lcNode] = lb;
     bounds[rcNode] = rb;
     cover[lcNode] = leftCount;
     cover[rcNode] = float(rCount);
-    leafValues[lcNode] = p.learningRate * clamp(-lG / (lH + p.lambda), lb.x, lb.y);
-    leafValues[rcNode] = p.learningRate * clamp(-rG / (rH + p.lambda), rb.x, rb.y);
+    leafValues[lcNode] = leaf_value(lG, lH, p.lambda, p.learningRate, lb);
+    leafValues[rcNode] = leaf_value(rG, rH, p.lambda, p.learningRate, rb);
 
     uint childDepth = L.depth + 1;
     bool canEval = childDepth < p.maxDepth && state->leaves + 1 < p.numLeaves
@@ -912,8 +952,7 @@ kernel void leaf_pick_apply(
     cl.node = lcNode; cl.segStart = L.segStart; cl.count = lCount;
     cl.G = lG; cl.H = lH; cl.depth = childDepth;
     cl.bestF = canEval ? -2 : -1;
-    cl.best.gain = -INFINITY; cl.best.bin = 0; cl.best.gl = 0; cl.best.hl = 0;
-    cl.best.flags = 0;
+    cl.best = split_none();
     LWOpen cr = cl;
     cr.node = rcNode; cr.segStart = L.segStart + lCount; cr.count = rCount;
     cr.G = rG; cr.H = rH;
@@ -985,22 +1024,8 @@ kernel void leaf_step(
             uint idxs[2] = { state->smallIdx, state->bigIdx };
             for (uint row = 0; row < 2; ++row) {
                 uint oi = idxs[row];
-                if (open[oi].bestF == -2) {
-                    int cf = -1;
-                    SplitResult cbest;
-                    cbest.gain = -INFINITY; cbest.bin = 0; cbest.gl = 0;
-                    cbest.hl = 0; cbest.flags = 0;
-                    for (uint f = 0; f < p.numFeatures; ++f) {
-                        SplitResult r = results[row * p.numFeatures + f];
-                        if (r.gain > cbest.gain) { cbest = r; cf = int(f); }
-                    }
-                    open[oi].bestF = cf;
-                    open[oi].best = cbest;
-                    if (cf >= 0 && (cbest.flags & FLAG_CATEGORICAL))
-                        for (uint w = 0; w < 8; ++w)
-                            open[oi].mask[w] =
-                                splitMask[(row * p.numFeatures + uint(cf)) * 8 + w];
-                }
+                if (open[oi].bestF == -2)
+                    lw_fold(open, oi, results, splitMask, row, p.numFeatures);
             }
         }
         spec->active = 0;
@@ -1015,14 +1040,7 @@ kernel void leaf_step(
         if (state->done != 0 || state->leaves >= p.numLeaves) {
             state->done = 1;
         } else {
-            int bi = -1;
-            float bg = p.minSplitGain;
-            for (uint i = 0; i < state->openCount; ++i) {
-                if (open[i].bestF >= 0 && isfinite(open[i].best.gain)
-                    && open[i].best.gain > bg) {
-                    bg = open[i].best.gain; bi = int(i);
-                }
-            }
+            int bi = lw_pick(open, state->openCount, p.minSplitGain);
             if (bi < 0) {
                 state->done = 1;
             } else {
@@ -1031,16 +1049,10 @@ kernel void leaf_step(
                 SplitResult best = L.best;
                 device const float *h = hist
                     + (((ulong)L.slot * p.numFeatures + uint(bestF)) * p.numBins) * HIST_CH;
-                float leftCount = 0.0f;
                 uint m8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                if (best.flags & FLAG_CATEGORICAL) {
+                if (best.flags & FLAG_CATEGORICAL)
                     for (uint w = 0; w < 8; ++w) m8[w] = L.mask[w];
-                    leftCount = mask_count(h, &open[bi].mask[0], p.numBins);
-                } else {
-                    for (uint b = 0; b <= best.bin; ++b) leftCount += h[b*HIST_CH+2];
-                    if (best.flags & FLAG_DEFAULT_LEFT)
-                        leftCount += h[(p.numBins-1)*HIST_CH+2];
-                }
+                float leftCount = left_count(h, best, &open[bi].mask[0], p.numBins);
                 NodeSplit ns; ns.feature = bestF; ns.bin = best.bin; ns.flags = best.flags;
                 splits[L.node] = ns;
                 gains[L.node] = best.gain;
@@ -1053,22 +1065,15 @@ kernel void leaf_step(
                 float rG = L.G - lG, rH = L.H - lH;
                 uint lCount = uint(leftCount);
                 uint rCount = L.count - lCount;
-                float2 pb = bounds[L.node];
-                float2 lb = pb, rb = pb;
                 int cst = (best.flags & FLAG_CATEGORICAL) ? 0 : int(monotone[bestF]);
-                if (cst != 0) {
-                    float vl = -lG / (lH + p.lambda);
-                    float vr = -rG / (rH + p.lambda);
-                    float mid = clamp(0.5f * (vl + vr), pb.x, pb.y);
-                    if (cst > 0) { lb.y = min(lb.y, mid); rb.x = max(rb.x, mid); }
-                    else         { lb.x = max(lb.x, mid); rb.y = min(rb.y, mid); }
-                }
+                float2 lb, rb;
+                child_bounds(bounds[L.node], cst, lG, lH, rG, rH, p.lambda, lb, rb);
                 bounds[lcNode] = lb;
                 bounds[rcNode] = rb;
                 cover[lcNode] = leftCount;
                 cover[rcNode] = float(rCount);
-                leafValues[lcNode] = p.learningRate * clamp(-lG / (lH + p.lambda), lb.x, lb.y);
-                leafValues[rcNode] = p.learningRate * clamp(-rG / (rH + p.lambda), rb.x, rb.y);
+                leafValues[lcNode] = leaf_value(lG, lH, p.lambda, p.learningRate, lb);
+                leafValues[rcNode] = leaf_value(rG, rH, p.lambda, p.learningRate, rb);
                 uint childDepth = L.depth + 1;
                 bool canEval = childDepth < p.maxDepth
                     && state->leaves + 1 < p.numLeaves && lCount > 0 && rCount > 0;
@@ -1083,8 +1088,7 @@ kernel void leaf_step(
                 cl.node = lcNode; cl.segStart = L.segStart; cl.count = lCount;
                 cl.G = lG; cl.H = lH; cl.depth = childDepth;
                 cl.bestF = canEval ? -2 : -1;
-                cl.best.gain = -INFINITY; cl.best.bin = 0; cl.best.gl = 0;
-                cl.best.hl = 0; cl.best.flags = 0;
+                cl.best = split_none();
                 cl.slot = 0;
                 LWOpen cr = cl;
                 cr.node = rcNode; cr.segStart = L.segStart + lCount; cr.count = rCount;
@@ -1480,57 +1484,29 @@ kernel void decide_splits(
             splits[a] = leaf; leafValues[a] = 0.0f; nodeGains[a] = 0.0f;
             continue;
         }
-        int bestF = -1;
-        SplitResult best;
-        best.gain = -INFINITY; best.bin = 0; best.gl = 0; best.hl = 0; best.flags = 0;
-        for (uint f = 0; f < p.numFeatures; ++f) {
-            SplitResult r = results[local * p.numFeatures + f];
-            if (r.gain > best.gain) { best = r; bestF = int(f); }
-        }
+        int bestF;
+        SplitResult best = best_feature(results + local * p.numFeatures, p.numFeatures, bestF);
         if (bestF >= 0 && isfinite(best.gain) && best.gain > p.minSplitGain) {
             NodeSplit ns; ns.feature = bestF; ns.bin = best.bin; ns.flags = best.flags;
             splits[a] = ns; leafValues[a] = 0.0f; nodeGains[a] = best.gain;
             device const float *h =
                 hist + (((ulong)local * p.numFeatures + uint(bestF)) * p.numBins) * HIST_CH;
-            float leftCount = 0.0f;
-            if (best.flags & FLAG_CATEGORICAL) {
-                device const uint *m =
-                    splitMask + ((ulong)local * p.numFeatures + uint(bestF)) * 8;
+            device const uint *m = splitMask + ((ulong)local * p.numFeatures + uint(bestF)) * 8;
+            if (best.flags & FLAG_CATEGORICAL)
                 for (uint w = 0; w < 8; ++w) catMask[a*8u + w] = m[w];
-                leftCount = mask_count(h, m, p.numBins);
-            } else {
-                for (uint b = 0; b <= best.bin; ++b) leftCount += h[b*HIST_CH+2];
-                if (best.flags & FLAG_DEFAULT_LEFT)
-                    leftCount += h[(p.numBins-1)*HIST_CH+2];
-            }
+            float leftCount = left_count(h, best, m, p.numBins);
+            float rG = st.x - best.gl, rH = st.y - best.hl;
             stats[2*a+1] = float4(best.gl, best.hl, leftCount, 0.0f);
-            stats[2*a+2] = float4(st.x - best.gl, st.y - best.hl, st.z - leftCount, 0.0f);
-            // Monotone bounds propagation (LightGBM basic mode): children
-            // inherit the parent's bounds; a split on a constrained numeric
-            // feature additionally caps both sides at the midpoint of the
-            // two child values.
-            float2 pb = bounds[a];
-            float2 lb = pb, rb = pb;
+            stats[2*a+2] = float4(rG, rH, st.z - leftCount, 0.0f);
             int cst = (best.flags & FLAG_CATEGORICAL) ? 0 : int(monotone[bestF]);
-            if (cst != 0) {
-                float vl = -best.gl / (best.hl + p.lambda);
-                float vr = -(st.x - best.gl) / (st.y - best.hl + p.lambda);
-                // Clamp the midpoint into the parent's bounds FIRST: nested
-                // constrained splits can otherwise drift the midpoint past
-                // an inherited bound, crossing the child interval (lo > hi)
-                // and silently discarding the ancestor's constraint.
-                float mid = clamp(0.5f * (vl + vr), pb.x, pb.y);
-                if (cst > 0) { lb.y = min(lb.y, mid); rb.x = max(rb.x, mid); }
-                else         { lb.x = max(lb.x, mid); rb.y = min(rb.y, mid); }
-            }
+            float2 lb, rb;
+            child_bounds(bounds[a], cst, best.gl, best.hl, rG, rH, p.lambda, lb, rb);
             bounds[2*a+1] = lb;
             bounds[2*a+2] = rb;
         } else {
             splits[a] = leaf;
-            float2 bb = bounds[a];
             nodeGains[a] = 0.0f;
-            leafValues[a] = p.learningRate
-                * clamp(-st.x / (st.y + p.lambda), bb.x, bb.y);
+            leafValues[a] = leaf_value(st.x, st.y, p.lambda, p.learningRate, bounds[a]);
         }
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -1589,9 +1565,8 @@ kernel void final_leaves(
     NodeSplit ns; ns.feature = -1; ns.bin = 0; ns.flags = 0;
     splits[a] = ns;
     float4 st = stats[a];
-    float2 bb = bounds[a];
     leafValues[a] = st.z >= 1.0f
-        ? p.learningRate * clamp(-st.x / (st.y + p.lambda), bb.x, bb.y) : 0.0f;
+        ? leaf_value(st.x, st.y, p.lambda, p.learningRate, bounds[a]) : 0.0f;
 }
 
 // Copy per-node sample counts out of the stats buffer so the host can
