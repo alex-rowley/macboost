@@ -463,6 +463,15 @@ class _BaseBooster:
         return _core.num_trees(self._handle) if self._handle else 0
 
     @property
+    def inference_backend(self):
+        """Which scorer predict() runs on: "metal" (the Swift core), "c"
+        (the compiled traversal in the Linux wheel) or "numpy". None when
+        the model is not fitted."""
+        if getattr(self, "_pymodel", None) is not None:
+            return self._pymodel.backend
+        return "metal" if self._handle is not None else None
+
+    @property
     def n_features_in_(self):
         """Raw input width (the projection's input width when one is set)."""
         if getattr(self, "_pymodel", None) is not None:

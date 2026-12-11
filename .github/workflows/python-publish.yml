@@ -1,6 +1,8 @@
-# Publishes the Python wheel to PyPI and attaches build artifacts to the
-# GitHub release. Same trigger/secret pattern as py-svg-chart, but the wheel
-# bundles a Metal dylib so it must build on an Apple-silicon macOS runner.
+# Publishes the Python wheels to PyPI and attaches build artifacts to the
+# GitHub release. The macOS wheel (py3-none-any) bundles the Metal dylib so
+# it must build on an Apple-silicon runner; the Linux wheels
+# (py3-none-manylinux_2_28_{x86_64,aarch64}) carry the compiled scorer
+# instead and are built in the manylinux containers on Linux runners.
 #
 # Release flow (see RELEASING.md):
 #   bump2version patch && git push && git push --tags
@@ -16,7 +18,34 @@ permissions:
   contents: write   # upload release assets
 
 jobs:
+  linux-wheels:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build manylinux wheel
+      run: docker run --rm -v "$PWD":/io quay.io/pypa/manylinux_2_28_${{ matrix.arch }} /io/scripts/build_linux_wheel.sh
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - name: Install wheel and test bit-identity
+      run: |
+        python -m pip install --quiet python/dist/*.whl
+        python -c "import macboost._pyinfer as p; assert p.c_scorer_available(), 'compiled scorer not loaded'"
+        python scripts/test_infer.py
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wheel-linux-${{ matrix.arch }}
+        path: python/dist/*.whl
+
   deploy:
+    needs: linux-wheels
     runs-on: macos-15
 
     steps:
@@ -31,10 +60,16 @@ jobs:
         swift test
     - name: Build wheel
       run: ./scripts/build_wheel.sh
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: wheel-linux-*
+        merge-multiple: true
+        path: python/dist
     - name: Attach artifacts to the release
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
+        ls -la python/dist
         gh release upload "$GITHUB_REF_NAME" python/dist/*.whl \
             .build/release/macboost --clobber
     # pypa/gh-action-pypi-publish is Linux-only; this job must run on macOS

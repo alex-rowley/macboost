@@ -4,6 +4,9 @@ export*/
 __pycache__/
 *.egg-info/
 python/macboost/libmacboostc.dylib
+python/macboost/libmacboost_infer.so
+python/macboost/libmacboost_infer.dylib
+python/raw/
 macboost_model.json
 predictions.csv
 .DS_Store

@@ -267,6 +267,23 @@ with _tf.TemporaryDirectory() as _tmp:
     check("PYBACKEND-MC-OK" in r.stdout,
           f"python backend multiclass raw scores match (stderr: {r.stderr[-300:] if r.returncode else 'clean'})")
 
+print("compiled scorer bit-identity (needs a C compiler)")
+import shutil as _shutil
+if _shutil.which("cc"):
+    with _tf.TemporaryDirectory() as _tmp:
+        _src = Path(__file__).resolve().parent.parent / "python" / "macboost" / "_infer.c"
+        subprocess.run(["cc", "-O2", "-std=c99", "-shared", "-fPIC",
+                        "-o", f"{_tmp}/libmacboost_infer.dylib", str(_src)], check=True)
+        env = dict(os.environ, MACBOOST_INFER_LIB=f"{_tmp}/libmacboost_infer.dylib",
+                   MACBOOST_INFER_TEST_TRIALS="100")
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "test_infer.py")],
+                           env=env, capture_output=True, text=True)
+        check("PASSED" in r.stdout,
+              f"compiled scorer bytes identical to numpy on fixtures and random forests "
+              f"(tail: {(r.stdout + r.stderr).strip().splitlines()[-1][:120]})")
+else:
+    print("  skipped: no C compiler")
+
 print("xgboost export parity")
 import xgboost as _xgb
 with _tf.TemporaryDirectory() as _tmp:

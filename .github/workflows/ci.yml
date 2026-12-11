@@ -16,3 +16,20 @@ jobs:
       run: swift test
     - name: CLI end-to-end
       run: ./scripts/test_cli.sh
+
+  # The Linux wheel's compiled scorer must stay bit-identical to the numpy
+  # traversal; build it the way the release does and score the fixtures.
+  linux-scorer:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build manylinux wheel
+      run: docker run --rm -v "$PWD":/io quay.io/pypa/manylinux_2_28_x86_64 /io/scripts/build_linux_wheel.sh
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - name: Install wheel and test bit-identity
+      run: |
+        python -m pip install --quiet python/dist/*.whl
+        python -c "import macboost._pyinfer as p; assert p.c_scorer_available(), 'compiled scorer not loaded'"
+        python scripts/test_infer.py

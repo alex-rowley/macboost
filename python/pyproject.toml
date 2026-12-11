@@ -15,4 +15,4 @@ build-backend = "setuptools.build_meta"
 packages = ["macboost"]
 
 [tool.setuptools.package-data]
-macboost = ["libmacboostc.dylib"]
+macboost = ["libmacboostc.dylib", "libmacboost_infer.so"]

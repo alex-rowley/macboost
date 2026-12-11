@@ -106,11 +106,12 @@ on 300k rows fit in 0.19s against 0.13s for the same columns as numerics.
 
 ## Install
 
-Training requires an Apple-silicon Mac on macOS 15+. The wheel itself
-installs on any platform — on Linux you get inference and model export,
-not training (see [Deployment](#deployment)). Any CPython works,
-including conda-forge builds (fixed in 1.6.2: earlier versions failed
-to compile the kernels under conda's SDK-11 interpreter).
+Training requires an Apple-silicon Mac on macOS 15+. The package itself
+installs on any platform — on Linux you get inference (with a compiled
+scorer, since 1.7.0) and model export, not training (see
+[Deployment](#deployment)). Any CPython works, including conda-forge
+builds (fixed in 1.6.2: earlier versions failed to compile the kernels
+under conda's SDK-11 interpreter).
 
 **Python** — a prebuilt wheel, no compiler or toolchain needed:
 
@@ -265,15 +266,29 @@ The library target has zero dependencies beyond Apple's OS frameworks.
 Models train on a Mac; they usually ship to Linux. Three paths, all
 producing identical predictions (verified in the test suite):
 
-**1. `pip install macboost` on the server.** The wheel installs anywhere.
-Off Apple silicon there is no Metal core, so training raises, but
-`load_model` falls back to a pure-numpy scorer with the same semantics —
-NaN routing, categorical splits, objective transforms:
+**1. `pip install macboost` on the server.** Off Apple silicon there is
+no Metal core, so training raises, but `load_model` lands on a portable
+scorer with the same semantics — NaN routing, categorical splits,
+objective transforms:
 
 ```python
 model = MacBoostRegressor.load_model("model.json")   # works on Linux
 preds = model.predict(X)
+model.inference_backend                               # "c" / "numpy" / "metal"
 ```
+
+On Linux x86_64 and aarch64 (glibc 2.28+, any CPython ≥ 3.10) the wheel
+carries a small compiled traversal, `libmacboost_infer.so`, built from
+`python/macboost/_infer.c`; everywhere else the same semantics run in
+numpy. The two give **bit-identical float32 output**: the C code only
+walks the trees and returns each (row, tree) leaf value, while the stored
+projection and the float64 sum across trees stay in numpy, so upgrading a
+box never changes a stored score. `scripts/test_infer.py` asserts the byte
+equality on real models and thousands of random forests. The compiled
+scorer is single-threaded (run processes, not threads); set
+`MACBOOST_INFER=numpy` to force the numpy traversal. Per call on a
+17-feature binary model, 900 rows, 300 trees of depth 6: numpy 10.1 ms,
+compiled 1.2 ms on an M4 Max.
 
 Fitted models also pickle: `joblib.dump`/`load`, `copy.deepcopy`, and
 joblib workers returning fitted estimators (`cross_validate(...,
@@ -281,12 +296,12 @@ return_estimator=True)`, skforecast's `ForecasterDirect`) all carry the
 model bytes, and unpickling where there is no Metal core lands on the
 same pure-Python scorer.
 
-Simplest path, and faster than it sounds: the scorer walks the whole
-forest level-synchronously (one `(rows, trees)` position matrix, ~12
-vectorized steps per call), so small-batch scoring actually beats
-XGBoost's C++ predictor — ~3× at single rows, break-even around batch 16.
-For large-batch, latency-critical serving use one of the exports (C++
-pulls ahead ~20× at 1k+ rows).
+Simplest path, and faster than it sounds: the numpy scorer walks the
+whole forest level-synchronously (one `(rows, trees)` position matrix,
+~12 vectorized steps per call), so small-batch scoring beats XGBoost's
+C++ predictor — ~3× at single rows, break-even around batch 16 — and the
+compiled traversal extends that lead. For very large batches in
+latency-critical serving, the exports below still win.
 
 **2. XGBoost export.** Emit a standard XGBoost JSON model and serve it
 with vanilla `xgboost` (or anything that loads one — e.g. Triton FIL):
@@ -539,9 +554,13 @@ XGBoost open-source suites (upstream sources cited per test in
   a stored projection scores raw and pre-projected input identically
 - End-to-end surfaces: `scripts/test_cli.sh` (CSV/TSV/LibSVM/mbds/
   multiclass/importance flows) and `uv run scripts/test_python.py`
-  (117 checks: sklearn interop incl. real GridSearchCV/cross_val_score
+  (118 checks: sklearn interop incl. real GridSearchCV/cross_val_score
   runs, objectives, weights, multiclass with string labels, SHAP,
   guardrails, pickle/deepcopy, calibration folds, input projections, MLX/PyTorch array interop)
+- **Compiled scorer ≡ numpy scorer**: `scripts/test_infer.py` (run by the
+  Linux CI job against the manylinux wheel, and by `test_python.py` on a
+  Mac when a C compiler is present) scores the committed fixture models
+  and 300 random forests through both and compares float32 bytes
 
 These tests caught real bugs during development — a double-applied
 learning rate under bagging, a monotonicity leak from crossed bounds in

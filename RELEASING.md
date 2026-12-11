@@ -17,12 +17,16 @@ Write the notes to a file; inline `--notes "$(cat <<'EOF' ...)"` breaks on
 apostrophes. Patch for fixes, minor for new parameters or any change to
 model behaviour or file formats.
 
-Publishing the release runs `.github/workflows/python-publish.yml` on a
-macOS arm64 runner: builds and tests the Swift core, builds the wheel
-(`scripts/build_wheel.sh`, bundles the Metal dylib, tagged
-`macosx_15_0_arm64`), attaches the wheel and the `macboost` CLI binary to
-the release, and uploads the wheel to PyPI. The push to `main` runs the CI
-workflow in parallel; both should be green before announcing.
+Publishing the release runs `.github/workflows/python-publish.yml`.
+Two Linux jobs (x86_64 and aarch64 runners) build the manylinux wheels in
+the `quay.io/pypa/manylinux_2_28_*` containers (`scripts/build_linux_wheel.sh`:
+compiles `python/macboost/_infer.c`, tags `py3-none-manylinux_2_28_<arch>`)
+and run `scripts/test_infer.py` against the installed wheel. The macOS
+arm64 job then builds and tests the Swift core, builds the universal
+`py3-none-any` wheel (`scripts/build_wheel.sh`, bundles the Metal dylib),
+attaches all three wheels and the `macboost` CLI binary to the release,
+and uploads the wheels to PyPI. The push to `main` runs the CI workflow in
+parallel; both should be green before announcing.
 
 ## Before tagging
 
@@ -43,4 +47,7 @@ arm64 environment.
    API tokens; scope it to the `macboost` project after the first upload).
 
 Local dry run of the whole artifact build: `./scripts/build_wheel.sh`,
-then `pip install python/dist/*.whl` in a clean venv.
+then `pip install python/dist/*.whl` in a clean venv. For the Linux wheel:
+`docker run --rm -v "$PWD":/io quay.io/pypa/manylinux_2_28_aarch64
+/io/scripts/build_linux_wheel.sh`, then install it in a `python:3.13-slim`
+container and run `scripts/test_infer.py`.
