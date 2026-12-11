@@ -42,7 +42,7 @@ except ImportError:
 from .projection import Projection
 
 __all__ = ["MacBoostRegressor", "MacBoostClassifier", "MacBoostError", "Projection"]
-__version__ = "1.6.3"
+__version__ = "1.7.0"
 
 # Native LightGBM / XGBoost spellings -> canonical macboost names.
 _ALIASES = {
